@@ -39,10 +39,14 @@ var (
 type Config struct {
 	// non boolean fields
 
-	User                 string            // Username
-	Passwd               string            // Password (requires User)
-	Net                  string            // Network (e.g. "tcp", "tcp6", "unix". default: "tcp")
-	Addr                 string            // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
+	User   string // Username
+	Passwd string // Password (requires User)
+	Net    string // Network (e.g. "tcp", "tcp6", "unix". default: "tcp")
+	Addr   string // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
+	// Endpoints is an optional list of equivalent TCP "host:port" servers. When
+	// non-nil it is the complete candidate set and replaces Addr for each new
+	// physical connection. See the README for selection and validation details.
+	Endpoints            []string
 	DBName               string            // Database name
 	Params               map[string]string // Connection parameters. Use Apply(AddParam(...)) to preserve insertion order.
 	ConnectionAttributes string            // Connection Attributes, comma-delimited string of user-defined "key:value" pairs
@@ -165,6 +169,10 @@ func OIDCToken(token string) Option {
 // If the function changes [Config.Addr] while [Config.TLS] is non-nil and its
 // InsecureSkipVerify field is false, it must also update ServerName to match
 // the hostname in the new address.
+//
+// When [Config.Endpoints] is configured, the candidate list is captured by the
+// connector and [Config.Addr] is ignored for new connections. BeforeConnect
+// must not change Config.Endpoints; returning a changed list is an error.
 func BeforeConnect(fn func(context.Context, *Config) error) Option {
 	return func(cfg *Config) error {
 		cfg.beforeConnect = fn
@@ -207,6 +215,7 @@ func Charset(charset, collation string) Option {
 
 func (cfg *Config) Clone() *Config {
 	cp := *cfg
+	cp.Endpoints = slices.Clone(cfg.Endpoints)
 	if cp.TLS != nil {
 		cp.TLS = cfg.TLS.Clone()
 	}
@@ -267,6 +276,12 @@ func (cfg *Config) normalize() error {
 		cfg.Addr = ensureHavePort(cfg.Addr)
 	}
 
+	if cfg.Endpoints != nil {
+		if err := validateEndpoints(cfg); err != nil {
+			return err
+		}
+	}
+
 	if cfg.TLS == nil {
 		switch cfg.TLSConfig {
 		case "false", "":
@@ -286,7 +301,9 @@ func (cfg *Config) normalize() error {
 		}
 	}
 
-	if cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
+	// With Endpoints the server name is derived from the endpoint selected for
+	// each connection instead of the base address.
+	if cfg.Endpoints == nil && cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
 		host, _, err := net.SplitHostPort(cfg.Addr)
 		if err == nil {
 			cfg.TLS.ServerName = host
@@ -404,6 +421,10 @@ func (cfg *Config) FormatDSN() string {
 
 	if cfg.ConnectionAttributes != "" {
 		writeDSNParam(&buf, &hasParam, "connectionAttributes", url.QueryEscape(cfg.ConnectionAttributes))
+	}
+
+	if len(cfg.Endpoints) > 0 {
+		writeDSNParam(&buf, &hasParam, "endpoints", url.QueryEscape(strings.Join(cfg.Endpoints, ",")))
 	}
 
 	if cfg.compress {
@@ -583,6 +604,12 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 	for v := range strings.SplitSeq(params, "&") {
 		key, value, found := strings.Cut(v, "=")
 		if !found {
+			// Every other key without a value keeps its historical meaning of
+			// "not a parameter". "endpoints" would silently disable routing,
+			// so reject it instead of falling back to the base address.
+			if key == "endpoints" {
+				return errors.New("invalid endpoints value: missing '='")
+			}
 			continue
 		}
 
@@ -788,6 +815,14 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 				return fmt.Errorf("invalid connectionAttributes value: %v", err)
 			}
 			cfg.ConnectionAttributes = connectionAttributes
+
+		// Equivalent server endpoints, comma-delimited "host:port" values.
+		case "endpoints":
+			endpoints, err := url.QueryUnescape(value)
+			if err != nil {
+				return fmt.Errorf("invalid endpoints value: %v", err)
+			}
+			cfg.Endpoints = strings.Split(endpoints, ",")
 
 		default:
 			value, err = url.QueryUnescape(value)

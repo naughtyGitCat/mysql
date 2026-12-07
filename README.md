@@ -151,6 +151,9 @@ The functions [net.JoinHostPort](https://golang.org/pkg/net/#JoinHostPort) and [
 
 For Unix domain sockets the address is the absolute path to the MySQL-Server-socket, e.g. `/var/run/mysqld/mysqld.sock` or `/tmp/mysql.sock`.
 
+See [`endpoints`](#endpoints) for selecting among several equivalent TCP
+servers.
+
 #### Parameters
 *Parameters are case-sensitive!*
 
@@ -295,6 +298,54 @@ supports it and fall back to zlib otherwise.
 Applications that do not import `mysql/zstd` do not compile or link
 `github.com/klauspost/compress`. The optional package's dependency is listed in the
 module's `go.mod`.
+
+##### `endpoints`
+
+```
+Type:           comma-delimited host:port list
+Valid Values:   (<host1>:<port1>,<host2>:<port2>,...)
+Default:        none
+```
+
+Opt-in selection among several equivalent MySQL-compatible servers. When set,
+this list is the complete candidate set and replaces the address from the DSN
+for every new physical connection. A single address/socket configuration is
+unaffected.
+
+Every entry must include an explicit port in the range 1-65535. IPv6 literals
+must be bracketed, e.g. `[::1]:3306`. Duplicate canonical host/port pairs are
+rejected, as are Unix socket networks.
+
+Each new physical connection starts at the next endpoint in round-robin order.
+If a connection attempt fails with a transport error while dialing or before a
+complete initial handshake is received (for example connection refused, DNS
+failure, timeout, EOF or reset), the next candidate is tried. An endpoint that
+fails this way is skipped for about one second. A server rejection (such as an
+authentication error), a malformed greeting, a TLS failure, or any error after
+the greeting are returned without trying another endpoint; statements and
+transactions are never replayed.
+
+Dialing and waiting for the initial greeting are bounded to about 2 seconds per
+candidate and 5 seconds per routing decision, capped by a tighter caller
+deadline or cancellation. Once a greeting is received, authentication and
+initialization are no longer covered by these routing limits.
+
+TLS verifies against the selected endpoint's host unless a TLS
+`ServerName` was already configured; client TLS and trust settings are never
+lowered. Custom `DialFunc`/`RegisterDialContext` functions receive the selected
+candidate address.
+
+With `endpoints` set, `Addr` is ignored for new physical connections. The
+candidate list is captured when the connector is created, so a
+[`BeforeConnect`](https://pkg.go.dev/github.com/go-sql-driver/mysql#BeforeConnect)
+hook must not change `Config.Endpoints`; returning a changed list is an error.
+The `endpoints` parameter name is reserved and must be written with a value, as
+in `?endpoints=host1:3306,host2:3306`.
+
+Reuse a [`NewConnector`](https://pkg.go.dev/github.com/go-sql-driver/mysql#NewConnector)
+to share round-robin and cooldown state across connections. Errors returned when
+no endpoint can be used are not `driver.ErrBadConn`, so `database/sql` does not
+retry the whole datasource.
 
 ##### `interpolateParams`
 

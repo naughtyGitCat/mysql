@@ -16,15 +16,24 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type connector struct {
-	cfg *Config // immutable private copy.
+	cfg         *Config           // immutable private copy.
+	endpoints   *endpointSelector // nil unless Config.Endpoints is configured.
+	endpointErr error             // validation error for raw Config values.
 }
 
 func encodeConnectionAttributes(cfg *Config) string {
+	serverHost, _, _ := net.SplitHostPort(cfg.Addr)
+	return encodeConnectionAttributesForHost(cfg, serverHost)
+}
+
+func encodeConnectionAttributesForHost(cfg *Config, serverHost string) string {
 	connAttrsBuf := make([]byte, 0)
 
 	// default connection attributes
@@ -36,7 +45,6 @@ func encodeConnectionAttributes(cfg *Config) string {
 	connAttrsBuf = appendLengthEncodedString(connAttrsBuf, connAttrPlatformValue)
 	connAttrsBuf = appendLengthEncodedString(connAttrsBuf, connAttrPid)
 	connAttrsBuf = appendLengthEncodedString(connAttrsBuf, strconv.Itoa(os.Getpid()))
-	serverHost, _, _ := net.SplitHostPort(cfg.Addr)
 	if serverHost != "" {
 		connAttrsBuf = appendLengthEncodedString(connAttrsBuf, connAttrServerHost)
 		connAttrsBuf = appendLengthEncodedString(connAttrsBuf, serverHost)
@@ -56,14 +64,20 @@ func encodeConnectionAttributes(cfg *Config) string {
 }
 
 func newConnector(cfg *Config) *connector {
-	return &connector{
-		cfg: cfg,
+	c := &connector{cfg: cfg}
+	if cfg.Endpoints != nil {
+		c.endpoints, c.endpointErr = newEndpointSelector(cfg.Endpoints)
 	}
+	return c
 }
 
 // Connect implements driver.Connector interface.
 // Connect returns a connection to the database.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
+	if c.endpointErr != nil {
+		return nil, c.endpointErr
+	}
+
 	var err error
 
 	// Invoke beforeConnect if present, with a copy of the configuration
@@ -78,6 +92,12 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		if err = cfg.checkUnsafeCharset(); err != nil {
 			return nil, err
 		}
+		// The endpoint candidates are validated and captured when the connector
+		// is created. Accepting a changed list here would silently dial the old
+		// one, so report the mismatch instead.
+		if (cfg.Endpoints != nil) != (c.cfg.Endpoints != nil) || !slices.Equal(cfg.Endpoints, c.cfg.Endpoints) {
+			return nil, errors.New("mysql: BeforeConnect cannot change Endpoints; the candidate list is fixed by the connector")
+		}
 		cfg.encodedAttributes = encodeConnectionAttributes(cfg)
 	}
 
@@ -85,69 +105,38 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, ErrOpenIDConnectTLS
 	}
 
-	// New mysqlConn
-	mc := &mysqlConn{
-		maxAllowedPacket: maxPacketSize,
-		maxWriteSize:     maxPacketSize - 1,
-		closech:          make(chan struct{}),
-		cfg:              cfg,
-	}
-	mc.parseTime = mc.cfg.ParseTime
-
-	// Connect to Server
-	dctx := ctx
-	if mc.cfg.Timeout > 0 {
-		var cancel context.CancelFunc
-		dctx, cancel = context.WithTimeout(ctx, mc.cfg.Timeout)
-		defer cancel()
+	// With Endpoints the configuration must be private to this connection:
+	// connection attributes are derived from the endpoint actually selected.
+	if c.endpoints != nil {
+		cfg = cfg.Clone()
 	}
 
-	if mc.cfg.DialFunc != nil {
-		mc.netConn, err = mc.cfg.DialFunc(dctx, mc.cfg.Net, mc.cfg.Addr)
-	} else {
-		dialsLock.RLock()
-		dial, ok := dials[mc.cfg.Net]
-		dialsLock.RUnlock()
-		if ok {
-			mc.netConn, err = dial(dctx, mc.cfg.Addr)
-		} else {
-			nd := net.Dialer{}
-			mc.netConn, err = nd.DialContext(dctx, mc.cfg.Net, mc.cfg.Addr)
-		}
-	}
+	// Connect to a server and read its Initialization Packet.
+	mc, hs, err := c.connectAndReadHandshake(ctx, cfg)
 	if err != nil {
-		return nil, err
-	}
-	mc.rawConn = mc.netConn
-
-	// Enable TCP Keepalives on TCP connections
-	if tc, ok := mc.netConn.(*net.TCPConn); ok {
-		if err := tc.SetKeepAlive(true); err != nil {
-			mc.cfg.Logger.Print(err)
-		}
-	}
-
-	// Call startWatcher for context support (From Go 1.8)
-	mc.startWatcher()
-	if err := mc.watchCancel(ctx); err != nil {
-		mc.cleanup()
 		return nil, err
 	}
 	defer mc.finish()
 
-	mc.buf = newBuffer()
-
-	// Reading Handshake Initialization Packet
-	authData, serverCapabilities, serverExtCapabilities, plugin, err := mc.readHandshakePacket()
-	if err != nil {
-		mc.cleanup()
-		return nil, err
+	if c.endpoints != nil {
+		// mc.cfg is cfg, so updating it here affects the Handshake Response.
+		cfg.encodedAttributes = encodeConnectionAttributesForHost(cfg, hs.host)
 	}
+
+	authData := hs.data
+	serverCapabilities := hs.serverCapabilities
+	serverExtCapabilities := hs.serverExtCapabilities
+	plugin := hs.plugin
 
 	if plugin == "" {
 		plugin = defaultAuthPlugin
 	}
-	if mc.cfg.TLS != nil && serverCapabilities&clientSSL == 0 && (!mc.cfg.AllowFallbackToPlaintext || cfg.openIDToken != "") {
+
+	// TLS verification uses the endpoint that was actually selected unless the
+	// user already configured an explicit server name.
+	tlsConfig := tlsConfigForEndpoint(cfg, hs.host)
+
+	if tlsConfig != nil && serverCapabilities&clientSSL == 0 && (!cfg.AllowFallbackToPlaintext || cfg.openIDToken != "") {
 		mc.cleanup()
 		return nil, ErrNoTLS
 	}
@@ -169,7 +158,7 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 			mc.cleanup()
 			return nil, err
 		}
-		tlsConn := tls.Client(mc.netConn, mc.cfg.TLS)
+		tlsConn := tls.Client(mc.netConn, tlsConfig)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			mc.cleanup()
 			if cerr := mc.canceled.Value(); cerr != nil {
@@ -271,6 +260,261 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 
 	return mc, nil
+}
+
+// handshakeResult is the server greeting read during connection setup.
+type handshakeResult struct {
+	data                  []byte
+	serverCapabilities    capabilityFlag
+	serverExtCapabilities extendedCapabilityFlag
+	plugin                string
+	host                  string // selected endpoint host, empty for a single addr
+}
+
+func newMySQLConn(cfg *Config) *mysqlConn {
+	mc := &mysqlConn{
+		maxAllowedPacket: maxPacketSize,
+		maxWriteSize:     maxPacketSize - 1,
+		closech:          make(chan struct{}),
+		cfg:              cfg,
+	}
+	mc.parseTime = cfg.ParseTime
+	return mc
+}
+
+// dial opens the network connection for addr and records the raw connection.
+func (mc *mysqlConn) dial(ctx context.Context, cfg *Config, addr string) error {
+	var err error
+	if cfg.DialFunc != nil {
+		mc.netConn, err = cfg.DialFunc(ctx, cfg.Net, addr)
+	} else {
+		dialsLock.RLock()
+		dial, ok := dials[cfg.Net]
+		dialsLock.RUnlock()
+		if ok {
+			mc.netConn, err = dial(ctx, addr)
+		} else {
+			nd := net.Dialer{}
+			mc.netConn, err = nd.DialContext(ctx, cfg.Net, addr)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	mc.rawConn = mc.netConn
+
+	// Enable TCP Keepalives on TCP connections
+	if tc, ok := mc.netConn.(*net.TCPConn); ok {
+		if err := tc.SetKeepAlive(true); err != nil {
+			mc.cfg.Logger.Print(err)
+		}
+	}
+	return nil
+}
+
+// connectAndReadHandshake dials the configured server (or one of the configured
+// endpoints) and reads the initial handshake. The caller owns mc when nil error
+// is returned and must call mc.finish when done.
+func (c *connector) connectAndReadHandshake(ctx context.Context, cfg *Config) (*mysqlConn, handshakeResult, error) {
+	if c.endpoints == nil {
+		mc := newMySQLConn(cfg)
+
+		dctx := ctx
+		if cfg.Timeout > 0 {
+			var cancel context.CancelFunc
+			dctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+			defer cancel()
+		}
+		if err := mc.dial(dctx, cfg, cfg.Addr); err != nil {
+			return nil, handshakeResult{}, err
+		}
+
+		// Call startWatcher for context support (From Go 1.8)
+		mc.startWatcher()
+		if err := mc.watchCancel(ctx); err != nil {
+			mc.cleanup()
+			return nil, handshakeResult{}, err
+		}
+		mc.buf = newBuffer()
+
+		data, serverCapabilities, serverExtCapabilities, plugin, err := mc.readHandshakePacket()
+		if err != nil {
+			mc.cleanup()
+			return nil, handshakeResult{}, err
+		}
+		return mc, handshakeResult{
+			data:                  data,
+			serverCapabilities:    serverCapabilities,
+			serverExtCapabilities: serverExtCapabilities,
+			plugin:                plugin,
+		}, nil
+	}
+
+	return c.connectToEndpoints(ctx, cfg)
+}
+
+// connectToEndpoints tries the configured endpoints once each in round-robin
+// order, failing over only for transport errors before a handshake arrives.
+func (c *connector) connectToEndpoints(ctx context.Context, cfg *Config) (*mysqlConn, handshakeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, handshakeResult{}, err
+	}
+
+	sel := c.endpoints
+	order, available := sel.beginRoute()
+	if !available {
+		return nil, handshakeResult{}, newEndpointConnectError(sel.addrs(), nil)
+	}
+
+	routingCtx, cancelRouting := context.WithTimeout(ctx, sel.routingTimeout)
+	defer cancelRouting()
+
+	var (
+		failures        []error
+		budgetExhausted bool
+	)
+	for _, idx := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, handshakeResult{}, err
+		}
+		if routingCtx.Err() != nil {
+			budgetExhausted = true
+			break
+		}
+
+		ep := sel.endpoints[idx]
+		attemptCtx, cancelAttempt := context.WithTimeout(routingCtx, sel.attemptTimeout)
+		dialCtx := attemptCtx
+		cancelDial := func() {}
+		if cfg.Timeout > 0 {
+			var cancel context.CancelFunc
+			dialCtx, cancel = context.WithTimeout(attemptCtx, cfg.Timeout)
+			cancelDial = cancel
+		}
+
+		mc := newMySQLConn(cfg)
+		err := mc.dial(dialCtx, cfg, ep.addr)
+		cancelDial()
+		if err != nil {
+			cancelAttempt()
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, handshakeResult{}, cerr
+			}
+			if routingCtx.Err() != nil {
+				budgetExhausted = true
+				break
+			}
+			// A context deadline from the per-candidate or cfg.Timeout cap is a
+			// dial timeout. Parent cancellation was handled above.
+			if !isRetryableEndpointError(err) && !errors.Is(err, context.DeadlineExceeded) {
+				return nil, handshakeResult{}, wrapEndpointError(ep.addr, err)
+			}
+			sel.cool(idx)
+			failures = append(failures, wrapEndpointError(ep.addr, err))
+			continue
+		}
+
+		// Call startWatcher for context support (From Go 1.8)
+		mc.startWatcher()
+		if err := mc.watchCancel(ctx); err != nil {
+			mc.cleanup()
+			cancelAttempt()
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, handshakeResult{}, cerr
+			}
+			return nil, handshakeResult{}, err
+		}
+		mc.buf = newBuffer()
+
+		// The routing limits cover dialing and waiting for the greeting. Use
+		// the attempt deadline as a ceiling on each greeting read so ReadTimeout
+		// can only make it tighter.
+		if deadline, ok := attemptCtx.Deadline(); ok {
+			mc.routingDeadline = deadline
+		}
+		mc.readBytes = 0
+
+		data, serverCapabilities, serverExtCapabilities, plugin, handshakeErr := mc.readHandshakePacket()
+		mc.routingDeadline = time.Time{}
+		if handshakeErr == nil {
+			// Authentication and initialization are no longer covered by the
+			// routing budgets, so drop any routing read deadline.
+			if err := mc.netConn.SetReadDeadline(time.Time{}); err != nil {
+				mc.cleanup()
+				cancelAttempt()
+				// The watcher may have closed the connection because the caller
+				// was canceled while the deadline was being cleared. Report the
+				// cancellation rather than the resulting net error.
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, handshakeResult{}, cerr
+				}
+				if cerr := mc.canceled.Value(); cerr != nil {
+					return nil, handshakeResult{}, cerr
+				}
+				return nil, handshakeResult{}, err
+			}
+			cancelAttempt()
+			return mc, handshakeResult{
+				data:                  data,
+				serverCapabilities:    serverCapabilities,
+				serverExtCapabilities: serverExtCapabilities,
+				plugin:                plugin,
+				host:                  ep.host,
+			}, nil
+		}
+
+		bytesRead := mc.readBytes
+		readErr := mc.readErr
+		mc.cleanup()
+		cancelAttempt()
+
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, handshakeResult{}, cerr
+		}
+		if routingCtx.Err() != nil {
+			budgetExhausted = true
+			break
+		}
+		// Fail over only if nothing (not even a partial greeting) was received
+		// and the failure is a retryable transport error. A server rejection or
+		// a malformed greeting must not switch to another endpoint.
+		if bytesRead == 0 && isRetryableEndpointError(readErr) {
+			sel.cool(idx)
+			failures = append(failures, wrapEndpointError(ep.addr, endpointAttemptError(handshakeErr, readErr)))
+			continue
+		}
+		return nil, handshakeResult{}, wrapEndpointError(ep.addr, endpointAttemptError(handshakeErr, readErr))
+	}
+
+	if budgetExhausted && len(failures) == 0 {
+		failures = append(failures, fmt.Errorf("mysql: routing timeout after %s", sel.routingTimeout))
+	}
+	return nil, handshakeResult{}, newEndpointConnectError(sel.addrs(), failures)
+}
+
+// endpointAttemptError keeps the transport error that ended an attempt before a
+// greeting was complete. readPacket replaces read failures with ErrInvalidConn,
+// which hides causes such as timeouts, so retain both: the read cause for the
+// caller and the protocol error for existing sentinel checks.
+func endpointAttemptError(handshakeErr, readErr error) error {
+	switch {
+	case readErr == nil || readErr == handshakeErr:
+		return handshakeErr
+	case handshakeErr == nil:
+		return readErr
+	default:
+		return errors.Join(handshakeErr, readErr)
+	}
+}
+
+// wrapEndpointError adds the endpoint address without allowing a sentinel that
+// database/sql treats as a whole-connection retry to escape from a more complex
+// multi-endpoint result.
+func wrapEndpointError(addr string, err error) error {
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, errBadConnNoWrite) {
+		return fmt.Errorf("mysql: endpoint %s: %v", addr, err)
+	}
+	return fmt.Errorf("mysql: endpoint %s: %w", addr, err)
 }
 
 // Driver implements driver.Connector interface.

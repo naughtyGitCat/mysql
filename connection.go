@@ -40,6 +40,11 @@ type mysqlConn struct {
 	parseTime        bool
 	compress         bool
 
+	// routingDeadline caps greeting reads while endpoints are being selected.
+	routingDeadline time.Time
+	readBytes       int   // bytes returned by the network during routing
+	readErr         error // last network read error, for endpoint classification
+
 	// for context support (Go 1.8+)
 	watching bool
 	watcher  chan<- context.Context
@@ -65,13 +70,23 @@ func (mc *mysqlConn) log(v ...any) {
 }
 
 func (mc *mysqlConn) readWithTimeout(b []byte) (int, error) {
-	to := mc.cfg.ReadTimeout
-	if to > 0 {
-		if err := mc.netConn.SetReadDeadline(time.Now().Add(to)); err != nil {
+	var deadline time.Time
+	if to := mc.cfg.ReadTimeout; to > 0 {
+		deadline = time.Now().Add(to)
+	}
+	if rd := mc.routingDeadline; !rd.IsZero() && (deadline.IsZero() || rd.Before(deadline)) {
+		deadline = rd
+	}
+	if !deadline.IsZero() {
+		if err := mc.netConn.SetReadDeadline(deadline); err != nil {
 			return 0, err
 		}
 	}
-	return mc.netConn.Read(b)
+	n, err := mc.netConn.Read(b)
+	if !mc.routingDeadline.IsZero() {
+		mc.readBytes += n
+	}
+	return n, err
 }
 
 func (mc *mysqlConn) writeWithTimeout(b []byte) (int, error) {

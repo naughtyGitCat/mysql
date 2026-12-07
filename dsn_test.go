@@ -228,6 +228,16 @@ var testDSNs = []struct {
 			cfg.Timeout = 10 * time.Second
 		}),
 	},
+	{
+		in: "foo:bar@tcp(base.example:3306)/baz?endpoints=a.example:3306,b.example:3307",
+		out: newTestConfig(func(cfg *Config) {
+			cfg.User = "foo"
+			cfg.Passwd = "bar"
+			cfg.Addr = "base.example:3306"
+			cfg.Endpoints = []string{"a.example:3306", "b.example:3307"}
+			cfg.DBName = "baz"
+		}),
+	},
 }
 
 func TestDSNParser(t *testing.T) {
@@ -259,8 +269,11 @@ func TestDSNParserInvalid(t *testing.T) {
 		"User:pass@tcp(1.2.3.4:3306)",           // no trailing slash
 		"net()/",                                // unknown default addr
 		"user:pass@tcp(127.0.0.1:3306)/db/name", // invalid dbname
-		"user:password@/dbname?allowFallbackToPlaintext=PREFERRED",          // wrong bool flag
-		"user:password@/dbname?connectionAttributes=attr1:/unescaped/value", // unescaped
+		"user:password@/dbname?allowFallbackToPlaintext=PREFERRED",            // wrong bool flag
+		"user:password@/dbname?connectionAttributes=attr1:/unescaped/value",   // unescaped
+		"user:password@/dbname?endpoints=a.example:3306,a.example:3306",       // duplicate endpoint
+		"user:password@unix(/tmp/mysql.sock)/dbname?endpoints=a.example:3306", // endpoints with unix network
+		"user:password@/dbname?endpoints=a.example",                           // missing endpoint port
 		//"/dbname?arg=/some/unescaped/path",
 	}
 
