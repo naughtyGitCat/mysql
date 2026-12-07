@@ -8,6 +8,7 @@ A MySQL-Driver for Go's [database/sql](https://golang.org/pkg/database/sql/) pac
 ![Go-MySQL-Driver logo](https://raw.github.com/wiki/go-sql-driver/mysql/gomysql_m.png "Golang Gopher holding the MySQL Dolphin")
 
 ---------------------------------------
+  * [Fork differences](#fork-differences)
   * [Features](#features)
   * [Requirements](#requirements)
   * [Installation](#installation)
@@ -30,6 +31,33 @@ A MySQL-Driver for Go's [database/sql](https://golang.org/pkg/database/sql/) pac
   * [License](#license)
 
 ---------------------------------------
+
+## Fork differences
+
+This repository is a fork of [Go-MySQL-Driver](https://github.com/go-sql-driver/mysql). It adds opt-in routing among multiple equivalent endpoints for each new physical connection, a feature not present in the upstream release this fork is based on. Without an endpoint list, single-address and Unix socket behavior is unchanged.
+
+Use equivalent endpoints for the same logical MySQL database or OceanBase tenant and access role. Do not mix a writer and a read-only replica in the same list.
+
+* `round-robin` (default) rotates the starting endpoint for each new physical connection.
+* `endpointStrategy=failover` starts each new physical connection at the highest-priority available endpoint. Both strategies skip endpoints in cooldown.
+* The driver tries another endpoint only after a retryable transport error during dialing or while waiting for the first greeting byte. Partial or malformed greetings, explicit server errors, TLS errors, and authentication failures do not trigger a switch.
+* Existing connections are not moved or closed by routing, and statements and transactions are not replayed.
+
+In Go, set `Config.Endpoints` and, optionally, `Config.EndpointStrategy = mysql.EndpointStrategyFailOver`. With a DSN, use the `endpoints` and `endpointStrategy=failover` parameters:
+
+```go
+cfg := mysql.NewConfig()
+cfg.User = "user"
+cfg.Endpoints = []string{"db1.example.com:3306", "db2.example.com:3306"}
+cfg.EndpointStrategy = mysql.EndpointStrategyFailOver // optional; round-robin is the default
+connector, err := mysql.NewConnector(cfg)
+```
+
+```text
+user@tcp(db1.example.com:3306)/dbname?endpoints=db1.example.com:3306,db2.example.com:3306&endpointStrategy=failover
+```
+
+The module path remains `github.com/go-sql-driver/mysql`, so existing imports are unchanged; select this fork with a `replace` directive or vendoring. See [endpoints](#endpoints) and [endpointStrategy](#endpointstrategy) for full behavior, validation, and timeouts.
 
 ## Features
   * Lightweight and [fast](https://github.com/go-sql-driver/sql-benchmark "golang MySQL-Driver performance")
@@ -318,14 +346,14 @@ rejected, as are Unix socket networks.
 
 Selection follows [`endpointStrategy`](#endpointstrategy): each new physical
 connection starts at the next endpoint in `round-robin` order (the default), or
-always at the highest-priority endpoint in `failover` order. For either
-strategy, if a connection attempt fails with a transport error while dialing or
-before a complete initial handshake is received (for example connection
-refused, DNS failure, timeout, EOF or reset), the next candidate is tried. An
-endpoint that fails this way is skipped for about one second. A server
-rejection (such as an authentication error), a malformed greeting, a TLS
-failure, or any error after the greeting are returned without trying another
-endpoint; statements and transactions are never replayed.
+always at the highest-priority available endpoint in `failover` order. For
+both strategies, the next candidate is tried only after a retryable transport
+error while dialing or while waiting for the first byte of the initial greeting
+(for example connection refused, DNS failure, timeout, EOF, or reset). An
+endpoint that fails this way is skipped for about one second. Partial or
+malformed greetings, explicit server errors, TLS and authentication failures,
+and any other errors after the greeting are returned without trying another
+endpoint. Statements and transactions are never replayed.
 
 Dialing and waiting for the initial greeting are bounded to about 2 seconds per
 candidate and 5 seconds per routing decision, capped by a tighter caller
