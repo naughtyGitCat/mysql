@@ -330,6 +330,192 @@ func TestParseDSNEndpointsInvalid(t *testing.T) {
 	}
 }
 
+func TestParseEndpointStrategy(t *testing.T) {
+	tests := []struct {
+		value   string
+		want    EndpointStrategy
+		wantErr bool
+	}{
+		{value: "round-robin", want: EndpointStrategyRoundRobin},
+		{value: "Round-Robin", want: EndpointStrategyRoundRobin},
+		{value: "ROUND-ROBIN", want: EndpointStrategyRoundRobin},
+		{value: "roundrobin", want: EndpointStrategyRoundRobin},
+		{value: "RoundRobin", want: EndpointStrategyRoundRobin},
+		{value: "failover", want: EndpointStrategyFailOver},
+		{value: "FailOver", want: EndpointStrategyFailOver},
+		{value: "FAILOVER", want: EndpointStrategyFailOver},
+		{value: "", wantErr: true},
+		{value: "round_robin", wantErr: true},
+		{value: "round robin", wantErr: true},
+		{value: "fail-over", wantErr: true},
+		{value: "fo", wantErr: true},
+		{value: " failover", wantErr: true},
+		{value: "failover ", wantErr: true},
+	}
+	for _, tt := range tests {
+		got, err := parseEndpointStrategy(tt.value)
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("parseEndpointStrategy(%q) = %q, want error", tt.value, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseEndpointStrategy(%q): %v", tt.value, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("parseEndpointStrategy(%q) = %q, want %q", tt.value, got, tt.want)
+		}
+	}
+}
+
+func TestParseDSNEndpointStrategy(t *testing.T) {
+	dsn := "user:pass@tcp(base.example:3306)/dbname?endpoints=a.example:3306,b.example:3307&endpointStrategy=failover"
+	cfg, err := ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("ParseDSN: %v", err)
+	}
+	if cfg.EndpointStrategy != EndpointStrategyFailOver {
+		t.Fatalf("EndpointStrategy = %q, want %q", cfg.EndpointStrategy, EndpointStrategyFailOver)
+	}
+	formatted := cfg.FormatDSN()
+	if !strings.Contains(formatted, "endpointStrategy=failover") {
+		t.Fatalf("FormatDSN() = %q, want explicit failover", formatted)
+	}
+	cfg2, err := ParseDSN(formatted)
+	if err != nil {
+		t.Fatalf("ParseDSN(FormatDSN()): %v", err)
+	}
+	if cfg2.EndpointStrategy != EndpointStrategyFailOver {
+		t.Fatalf("round-trip EndpointStrategy = %q, want failover", cfg2.EndpointStrategy)
+	}
+
+	// Strategy values are matched case-insensitively.
+	upper, err := ParseDSN("tcp(db.example:3306)/?endpoints=a.example:3306&endpointStrategy=FailOver")
+	if err != nil {
+		t.Fatalf("ParseDSN mixed-case failover: %v", err)
+	}
+	if upper.EndpointStrategy != EndpointStrategyFailOver {
+		t.Fatalf("mixed-case failover parsed as %q", upper.EndpointStrategy)
+	}
+
+	// Accepted spellings are canonicalized. Explicit round-robin is the
+	// default, so it is omitted when formatting and round-trips as the default.
+	for _, value := range []string{"RoundRobin", "round-robin", "ROUND-ROBIN", "roundrobin"} {
+		cfg, err := ParseDSN("tcp(db.example:3306)/?endpoints=a.example:3306&endpointStrategy=" + value)
+		if err != nil {
+			t.Fatalf("ParseDSN(%q): %v", value, err)
+		}
+		if cfg.EndpointStrategy != EndpointStrategyRoundRobin {
+			t.Fatalf("endpointStrategy=%s parsed as %q, want round-robin", value, cfg.EndpointStrategy)
+		}
+		if strings.Contains(cfg.FormatDSN(), "endpointStrategy=") {
+			t.Fatalf("FormatDSN() = %q, explicit round-robin should be omitted", cfg.FormatDSN())
+		}
+	}
+
+	// Absent means the default and is not serialized.
+	def, err := ParseDSN("tcp(db.example:3306)/?endpoints=a.example:3306")
+	if err != nil {
+		t.Fatalf("ParseDSN default: %v", err)
+	}
+	if def.EndpointStrategy != "" {
+		t.Fatalf("default EndpointStrategy = %q, want empty", def.EndpointStrategy)
+	}
+	if strings.Contains(def.FormatDSN(), "endpointStrategy=") {
+		t.Fatalf("FormatDSN() = %q, default strategy should be omitted", def.FormatDSN())
+	}
+}
+
+func TestFormatDSNEndpointStrategyBeforeNormalization(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Endpoints = []string{"a.example:3306", "b.example:3306"}
+	cfg.EndpointStrategy = "FailOver"
+	decoded, err := ParseDSN(cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.EndpointStrategy != EndpointStrategyFailOver {
+		t.Fatalf("round-trip EndpointStrategy = %q, want failover", decoded.EndpointStrategy)
+	}
+
+	cfg.EndpointStrategy = "invalid &endpointStrategy=round-robin"
+	if _, err := ParseDSN(cfg.FormatDSN()); err == nil {
+		t.Fatal("FormatDSN masked an invalid EndpointStrategy")
+	}
+}
+
+func TestParseDSNEndpointStrategyInvalid(t *testing.T) {
+	invalid := []string{
+		"tcp(db.example:3306)/?endpointStrategy=",
+		"tcp(db.example:3306)/?endpointStrategy=bogus",
+		"tcp(db.example:3306)/?endpoints=a.example:3306&endpointStrategy=round_robin",
+		// Failover requires an explicit endpoint list.
+		"tcp(db.example:3306)/?endpointStrategy=failover",
+		"tcp(db.example:3306)/?endpoints=&endpointStrategy=failover",
+		// A bare key must not silently fall back to the default.
+		"tcp(db.example:3306)/?endpointStrategy",
+		"tcp(db.example:3306)/?endpoints=a.example:3306&endpointStrategy",
+	}
+	for _, dsn := range invalid {
+		if _, err := ParseDSN(dsn); err == nil {
+			t.Errorf("ParseDSN(%q) did not error", dsn)
+		}
+	}
+
+	// Round-robin without a list is a no-op rather than an error.
+	for _, dsn := range []string{
+		"tcp(db.example:3306)/?endpointStrategy=round-robin",
+		"tcp(db.example:3306)/?endpointStrategy=RoundRobin",
+	} {
+		if _, err := ParseDSN(dsn); err != nil {
+			t.Errorf("ParseDSN(%q): %v", dsn, err)
+		}
+	}
+}
+
+func TestConfigEndpointStrategyValidation(t *testing.T) {
+	// Failover without an explicit list is rejected by NewConnector.
+	cfg := NewConfig()
+	cfg.EndpointStrategy = EndpointStrategyFailOver
+	if _, err := NewConnector(cfg); err == nil || !strings.Contains(err.Error(), "endpoints") {
+		t.Fatalf("NewConnector without endpoints = %v, want an endpoints error", err)
+	}
+
+	// Programmatic values are canonicalized, so call order and spelling do not
+	// matter.
+	cfg = NewConfig()
+	cfg.EndpointStrategy = EndpointStrategy("FailOver")
+	cfg.Endpoints = []string{"a.example:3306", "b.example:3307"}
+	dc, err := NewConnector(cfg)
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	c, ok := dc.(*connector)
+	if !ok {
+		t.Fatalf("NewConnector returned %T, want *connector", dc)
+	}
+	if c.endpoints == nil || c.endpoints.strategy != EndpointStrategyFailOver {
+		t.Fatalf("selector strategy = %v, want failover", c.endpoints)
+	}
+
+	// Unknown programmatic values are configuration errors.
+	cfg = NewConfig()
+	cfg.Endpoints = []string{"a.example:3306"}
+	cfg.EndpointStrategy = EndpointStrategy("bogus")
+	if _, err := NewConnector(cfg); err == nil || !strings.Contains(err.Error(), "endpointStrategy") {
+		t.Fatalf("NewConnector with invalid strategy = %v, want a configuration error", err)
+	}
+
+	// Explicit round-robin without a list is a no-op.
+	cfg = NewConfig()
+	cfg.EndpointStrategy = EndpointStrategyRoundRobin
+	if _, err := NewConnector(cfg); err != nil {
+		t.Fatalf("NewConnector explicit round-robin without endpoints: %v", err)
+	}
+}
+
 func TestConfigCloneEndpoints(t *testing.T) {
 	cfg := NewConfig()
 	cfg.Endpoints = []string{"a.example:3306", "b.example:3307"}
@@ -387,7 +573,7 @@ func TestEncodeConnectionAttributesForHost(t *testing.T) {
 }
 
 func TestEndpointSelectorRoundRobin(t *testing.T) {
-	sel, err := newEndpointSelector([]string{"a.example:1", "b.example:2", "c.example:3"})
+	sel, err := newEndpointSelector([]string{"a.example:1", "b.example:2", "c.example:3"}, EndpointStrategyRoundRobin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +591,7 @@ func TestEndpointSelectorRoundRobin(t *testing.T) {
 
 func TestEndpointSelectorCoolingAndRecovery(t *testing.T) {
 	now := time.Unix(1000, 0)
-	sel, err := newEndpointSelector([]string{"a.example:1", "b.example:2", "c.example:3"})
+	sel, err := newEndpointSelector([]string{"a.example:1", "b.example:2", "c.example:3"}, EndpointStrategyRoundRobin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,6 +624,57 @@ func TestEndpointSelectorCoolingAndRecovery(t *testing.T) {
 	}
 }
 
+func TestEndpointSelectorFailOverPriority(t *testing.T) {
+	now := time.Unix(3000, 0)
+	sel, err := newEndpointSelector([]string{"a.example:1", "b.example:2", "c.example:3"}, EndpointStrategyFailOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel.now = func() time.Time { return now }
+
+	// Every route starts at the highest-priority endpoint: no rotating cursor.
+	for i := range 3 {
+		order, available := sel.beginRoute()
+		if !available {
+			t.Fatalf("route %d: no endpoint available", i)
+		}
+		if fmt.Sprint(order) != fmt.Sprint([]int{0, 1, 2}) {
+			t.Fatalf("route %d order = %v, want [0 1 2]", i, order)
+		}
+	}
+
+	// A cooling first endpoint is skipped but not forgotten.
+	sel.cool(0)
+	order, available := sel.beginRoute()
+	if !available {
+		t.Fatal("no endpoint available after cooling the first")
+	}
+	if fmt.Sprint(order) != fmt.Sprint([]int{1, 2}) {
+		t.Fatalf("order = %v, want [1 2]", order)
+	}
+
+	// A cooling lower-priority endpoint does not hide a healthy higher one.
+	now = now.Add(defaultEndpointCooldown + time.Millisecond)
+	sel.cool(2)
+	order, available = sel.beginRoute()
+	if !available {
+		t.Fatal("no endpoint available")
+	}
+	if fmt.Sprint(order) != fmt.Sprint([]int{0, 1}) {
+		t.Fatalf("order = %v, want [0 1]", order)
+	}
+
+	// After the cooldown the first endpoint is tried first again.
+	now = now.Add(defaultEndpointCooldown + time.Millisecond)
+	order, available = sel.beginRoute()
+	if !available {
+		t.Fatal("no endpoint available after cooldown")
+	}
+	if fmt.Sprint(order) != fmt.Sprint([]int{0, 1, 2}) {
+		t.Fatalf("order = %v, want [0 1 2]", order)
+	}
+}
+
 func TestEndpointsRoundRobinAcrossConnections(t *testing.T) {
 	first := startTestEndpointServer(t, "ok")
 	second := startTestEndpointServer(t, "ok")
@@ -461,6 +698,123 @@ func TestEndpointsRoundRobinAcrossConnections(t *testing.T) {
 	}
 	if want := "first second first second"; strings.Join(got, " ") != want {
 		t.Fatalf("connection order = %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
+func TestEndpointsFailOverUsesFirstForNewConnections(t *testing.T) {
+	first := startTestEndpointServer(t, "ok")
+	second := startTestEndpointServer(t, "ok")
+	cfg := newTestEndpointConfig([]string{first.addr(), second.addr()})
+	cfg.EndpointStrategy = EndpointStrategyFailOver
+	c := newTestEndpointConnector(t, cfg)
+
+	for i := range 4 {
+		if err := connectAndClose(t, c); err != nil {
+			t.Fatalf("Connect #%d: %v", i+1, err)
+		}
+	}
+	if first.accepts.Load() != 4 {
+		t.Fatalf("first accepts = %d, want 4", first.accepts.Load())
+	}
+	if second.accepts.Load() != 0 {
+		t.Fatalf("second accepts = %d, want 0", second.accepts.Load())
+	}
+}
+
+func TestEndpointsExplicitRoundRobinUnchanged(t *testing.T) {
+	first := startTestEndpointServer(t, "ok")
+	second := startTestEndpointServer(t, "ok")
+	cfg := newTestEndpointConfig([]string{first.addr(), second.addr()})
+	cfg.EndpointStrategy = EndpointStrategyRoundRobin
+	c := newTestEndpointConnector(t, cfg)
+
+	var got []string
+	for range 4 {
+		beforeFirst := first.accepts.Load()
+		beforeSecond := second.accepts.Load()
+		if err := connectAndClose(t, c); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		switch {
+		case first.accepts.Load() == beforeFirst+1 && second.accepts.Load() == beforeSecond:
+			got = append(got, "first")
+		case second.accepts.Load() == beforeSecond+1 && first.accepts.Load() == beforeFirst:
+			got = append(got, "second")
+		default:
+			t.Fatalf("unexpected accept counts first=%d second=%d", first.accepts.Load(), second.accepts.Load())
+		}
+	}
+	if want := "first second first second"; strings.Join(got, " ") != want {
+		t.Fatalf("connection order = %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
+func TestEndpointsFailOverFallbackAfterCooldown(t *testing.T) {
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	alive := startTestEndpointServer(t, "ok")
+
+	var mu sync.Mutex
+	dials := map[string]int{}
+	cfg := newTestEndpointConfig([]string{deadAddr, alive.addr()})
+	cfg.EndpointStrategy = EndpointStrategyFailOver
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		dials[addr]++
+		mu.Unlock()
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	c := newTestEndpointConnector(t, cfg)
+	c.endpoints.attemptTimeout = 200 * time.Millisecond
+	c.endpoints.routingTimeout = time.Second
+
+	now := time.Unix(4000, 0)
+	c.endpoints.now = func() time.Time { return now }
+
+	// First connection: the priority candidate fails, the second succeeds.
+	if err := connectAndClose(t, c); err != nil {
+		t.Fatalf("Connect #1: %v", err)
+	}
+	// While the first candidate cools, new connections go straight to the
+	// second.
+	for i := 2; i <= 3; i++ {
+		if err := connectAndClose(t, c); err != nil {
+			t.Fatalf("Connect #%d: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	deadDials := dials[deadAddr]
+	aliveDials := dials[alive.addr()]
+	mu.Unlock()
+	if deadDials != 1 {
+		t.Fatalf("dead endpoint dialed %d times while cooling, want 1", deadDials)
+	}
+	if aliveDials != 3 {
+		t.Fatalf("alive endpoint dialed %d times, want 3", aliveDials)
+	}
+
+	// After the cooldown, a new physical connection tries the first candidate
+	// again before falling back. Existing sessions are not touched.
+	now = now.Add(defaultEndpointCooldown + time.Millisecond)
+	if err := connectAndClose(t, c); err != nil {
+		t.Fatalf("Connect #4: %v", err)
+	}
+
+	mu.Lock()
+	deadDials = dials[deadAddr]
+	aliveDials = dials[alive.addr()]
+	mu.Unlock()
+	if deadDials != 2 {
+		t.Fatalf("dead endpoint dialed %d times after cooldown, want 2", deadDials)
+	}
+	if aliveDials != 4 {
+		t.Fatalf("alive endpoint dialed %d times after cooldown, want 4", aliveDials)
 	}
 }
 
@@ -902,6 +1256,38 @@ func TestEndpointsBeforeConnectCannotChangeCandidates(t *testing.T) {
 	}
 	if first.accepts.Load() != 1 || second.accepts.Load() != 0 {
 		t.Fatalf("accepts first=%d second=%d, want the configured endpoint only", first.accepts.Load(), second.accepts.Load())
+	}
+}
+
+func TestEndpointsBeforeConnectCannotChangeStrategy(t *testing.T) {
+	first := startTestEndpointServer(t, "ok")
+	second := startTestEndpointServer(t, "ok")
+
+	cfg := newTestEndpointConfig([]string{first.addr(), second.addr()})
+	cfg.beforeConnect = func(_ context.Context, cfg *Config) error {
+		cfg.EndpointStrategy = EndpointStrategyFailOver
+		return nil
+	}
+	c := newTestEndpointConnector(t, cfg)
+	if _, err := c.Connect(context.Background()); err == nil || !strings.Contains(err.Error(), "EndpointStrategy") {
+		t.Fatalf("Connect error = %v, want a BeforeConnect strategy error", err)
+	}
+	if first.accepts.Load()+second.accepts.Load() != 0 {
+		t.Fatalf("dialed after BeforeConnect changed the strategy: first=%d second=%d", first.accepts.Load(), second.accepts.Load())
+	}
+
+	// Spelling the default round-robin explicitly is not a change.
+	cfg2 := newTestEndpointConfig([]string{first.addr(), second.addr()})
+	cfg2.beforeConnect = func(_ context.Context, cfg *Config) error {
+		cfg.EndpointStrategy = EndpointStrategyRoundRobin
+		return nil
+	}
+	c2 := newTestEndpointConnector(t, cfg2)
+	if err := connectAndClose(t, c2); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if first.accepts.Load() != 1 || second.accepts.Load() != 0 {
+		t.Fatalf("accepts first=%d second=%d, want the default round-robin order", first.accepts.Load(), second.accepts.Load())
 	}
 }
 

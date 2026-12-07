@@ -316,14 +316,16 @@ Every entry must include an explicit port in the range 1-65535. IPv6 literals
 must be bracketed, e.g. `[::1]:3306`. Duplicate canonical host/port pairs are
 rejected, as are Unix socket networks.
 
-Each new physical connection starts at the next endpoint in round-robin order.
-If a connection attempt fails with a transport error while dialing or before a
-complete initial handshake is received (for example connection refused, DNS
-failure, timeout, EOF or reset), the next candidate is tried. An endpoint that
-fails this way is skipped for about one second. A server rejection (such as an
-authentication error), a malformed greeting, a TLS failure, or any error after
-the greeting are returned without trying another endpoint; statements and
-transactions are never replayed.
+Selection follows [`endpointStrategy`](#endpointstrategy): each new physical
+connection starts at the next endpoint in `round-robin` order (the default), or
+always at the highest-priority endpoint in `failover` order. For either
+strategy, if a connection attempt fails with a transport error while dialing or
+before a complete initial handshake is received (for example connection
+refused, DNS failure, timeout, EOF or reset), the next candidate is tried. An
+endpoint that fails this way is skipped for about one second. A server
+rejection (such as an authentication error), a malformed greeting, a TLS
+failure, or any error after the greeting are returned without trying another
+endpoint; statements and transactions are never replayed.
 
 Dialing and waiting for the initial greeting are bounded to about 2 seconds per
 candidate and 5 seconds per routing decision, capped by a tighter caller
@@ -336,16 +338,45 @@ lowered. Custom `DialFunc`/`RegisterDialContext` functions receive the selected
 candidate address.
 
 With `endpoints` set, `Addr` is ignored for new physical connections. The
-candidate list is captured when the connector is created, so a
+candidate list and strategy are captured when the connector is created, so a
 [`BeforeConnect`](https://pkg.go.dev/github.com/go-sql-driver/mysql#BeforeConnect)
-hook must not change `Config.Endpoints`; returning a changed list is an error.
-The `endpoints` parameter name is reserved and must be written with a value, as
-in `?endpoints=host1:3306,host2:3306`.
+hook must not change `Config.Endpoints` or `Config.EndpointStrategy`; returning
+a changed value is an error. The `endpoints` parameter name is reserved and must
+be written with a value, as in `?endpoints=host1:3306,host2:3306`.
 
 Reuse a [`NewConnector`](https://pkg.go.dev/github.com/go-sql-driver/mysql#NewConnector)
-to share round-robin and cooldown state across connections. Errors returned when
+to share selection and cooldown state across connections. Errors returned when
 no endpoint can be used are not `driver.ErrBadConn`, so `database/sql` does not
 retry the whole datasource.
+
+##### `endpointStrategy`
+
+```
+Type:           string
+Valid Values:   round-robin, failover
+Default:        round-robin
+```
+
+Selects how the [`endpoints`](#endpoints) list is tried for each new physical
+connection.
+
+- `round-robin` (the default) starts each new connection at the next endpoint
+  and fails over to the following candidates.
+- `failover` always tries the endpoints in their configured priority order,
+  skipping candidates that are still cooling down. It requires an explicit
+  `endpoints` list; configuring it without one is an error.
+
+Values are matched case-insensitively, and `RoundRobin` is accepted as another
+spelling of `round-robin`. No other aliases or surrounding whitespace are
+recognized. `round-robin` is the default, so it is omitted from
+[`FormatDSN`](https://pkg.go.dev/github.com/go-sql-driver/mysql#Config.FormatDSN);
+an explicitly configured `failover` is preserved.
+
+Both modes apply only to new physical connections. A failed or cooling
+endpoint is retried by a later new connection after its cooldown expires;
+existing sessions are never moved, preempted, or replayed, and no health
+checks, weights, or endpoint discovery are performed. All endpoints must be
+equivalent MySQL-compatible servers.
 
 ##### `interpolateParams`
 

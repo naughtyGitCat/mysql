@@ -32,6 +32,45 @@ const (
 	defaultEndpointCooldown = time.Second
 )
 
+// EndpointStrategy selects how each new physical connection chooses from
+// [Config.Endpoints].
+type EndpointStrategy string
+
+const (
+	// EndpointStrategyRoundRobin starts each new physical connection at the next
+	// endpoint and fails over to the following candidates. It is the default.
+	EndpointStrategyRoundRobin EndpointStrategy = "round-robin"
+
+	// EndpointStrategyFailOver always tries the endpoints in their configured
+	// priority order, skipping candidates that are still cooling down. It
+	// requires a non-empty [Config.Endpoints] list.
+	EndpointStrategyFailOver EndpointStrategy = "failover"
+)
+
+// parseEndpointStrategy validates and canonicalizes one strategy spelling. The
+// canonical values are "round-robin" and "failover". Matching is case
+// insensitive and "RoundRobin" (read as "roundrobin") is also accepted; no
+// other aliases or surrounding whitespace are recognized.
+func parseEndpointStrategy(value string) (EndpointStrategy, error) {
+	switch strings.ToLower(value) {
+	case string(EndpointStrategyRoundRobin), "roundrobin":
+		return EndpointStrategyRoundRobin, nil
+	case string(EndpointStrategyFailOver):
+		return EndpointStrategyFailOver, nil
+	default:
+		return "", fmt.Errorf("mysql: invalid endpointStrategy value %q: must be \"round-robin\" or \"failover\"", value)
+	}
+}
+
+// normalizedEndpointStrategy maps the zero value to the default round-robin
+// strategy and canonicalizes any other accepted spelling.
+func normalizedEndpointStrategy(value EndpointStrategy) (EndpointStrategy, error) {
+	if value == "" {
+		return EndpointStrategyRoundRobin, nil
+	}
+	return parseEndpointStrategy(string(value))
+}
+
 // endpoint is a validated "host:port" candidate.
 type endpoint struct {
 	host string
@@ -144,6 +183,7 @@ func tlsConfigForEndpoint(cfg *Config, host string) *tls.Config {
 // connector/options pair. Locks are held only for in-memory state.
 type endpointSelector struct {
 	endpoints      []endpoint
+	strategy       EndpointStrategy
 	attemptTimeout time.Duration
 	routingTimeout time.Duration
 	cooldown       time.Duration
@@ -154,13 +194,18 @@ type endpointSelector struct {
 	coolingUntil []time.Time
 }
 
-func newEndpointSelector(raw []string) (*endpointSelector, error) {
+func newEndpointSelector(raw []string, strategy EndpointStrategy) (*endpointSelector, error) {
 	endpoints, err := parseEndpointList(raw)
+	if err != nil {
+		return nil, err
+	}
+	strategy, err = normalizedEndpointStrategy(strategy)
 	if err != nil {
 		return nil, err
 	}
 	return &endpointSelector{
 		endpoints:      endpoints,
+		strategy:       strategy,
 		attemptTimeout: defaultEndpointAttemptTimeout,
 		routingTimeout: defaultEndpointRoutingTimeout,
 		cooldown:       defaultEndpointCooldown,
@@ -177,16 +222,29 @@ func (s *endpointSelector) addrs() []string {
 	return addrs
 }
 
-// beginRoute advances the round-robin cursor and returns the available
-// endpoints in candidate order. available is false when every endpoint is
-// cooling down, in which case no network I/O should be attempted.
+// beginRoute returns the available endpoints in candidate order. Round-robin
+// advances a cursor so each route starts at the next endpoint; failover always
+// starts at the highest-priority endpoint and never rotates. available is false
+// when every endpoint is cooling down, in which case no network I/O should be
+// attempted.
 func (s *endpointSelector) beginRoute() (order []int, available bool) {
-	start := int((s.next.Add(1) - 1) % uint64(len(s.endpoints)))
 	now := s.now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	order = make([]int, 0, len(s.endpoints))
+
+	if s.strategy == EndpointStrategyFailOver {
+		for i := range s.endpoints {
+			if now.Before(s.coolingUntil[i]) {
+				continue
+			}
+			order = append(order, i)
+		}
+		return order, len(order) > 0
+	}
+
+	start := int((s.next.Add(1) - 1) % uint64(len(s.endpoints)))
 	for i := range s.endpoints {
 		idx := (start + i) % len(s.endpoints)
 		if now.Before(s.coolingUntil[idx]) {

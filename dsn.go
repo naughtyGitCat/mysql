@@ -45,8 +45,13 @@ type Config struct {
 	Addr   string // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
 	// Endpoints is an optional list of equivalent TCP "host:port" servers. When
 	// non-nil it is the complete candidate set and replaces Addr for each new
-	// physical connection. See the README for selection and validation details.
+	// physical connection. EndpointStrategy selects how a new physical
+	// connection chooses from that list: the zero value is
+	// EndpointStrategyRoundRobin, while EndpointStrategyFailOver always tries
+	// the configured priority order and requires Endpoints. See the README for
+	// selection and validation details.
 	Endpoints            []string
+	EndpointStrategy     EndpointStrategy
 	DBName               string            // Database name
 	Params               map[string]string // Connection parameters. Use Apply(AddParam(...)) to preserve insertion order.
 	ConnectionAttributes string            // Connection Attributes, comma-delimited string of user-defined "key:value" pairs
@@ -170,9 +175,10 @@ func OIDCToken(token string) Option {
 // InsecureSkipVerify field is false, it must also update ServerName to match
 // the hostname in the new address.
 //
-// When [Config.Endpoints] is configured, the candidate list is captured by the
-// connector and [Config.Addr] is ignored for new connections. BeforeConnect
-// must not change Config.Endpoints; returning a changed list is an error.
+// When [Config.Endpoints] is configured, the candidate list and its
+// [Config.EndpointStrategy] are captured by the connector and [Config.Addr] is
+// ignored for new connections. BeforeConnect must not change Config.Endpoints
+// or Config.EndpointStrategy; returning a changed value is an error.
 func BeforeConnect(fn func(context.Context, *Config) error) Option {
 	return func(cfg *Config) error {
 		cfg.beforeConnect = fn
@@ -280,6 +286,19 @@ func (cfg *Config) normalize() error {
 		if err := validateEndpoints(cfg); err != nil {
 			return err
 		}
+	}
+
+	// Canonicalize an explicitly configured strategy and reject combinations
+	// that cannot work. The zero value keeps the default round-robin behavior.
+	if cfg.EndpointStrategy != "" {
+		strategy, err := parseEndpointStrategy(string(cfg.EndpointStrategy))
+		if err != nil {
+			return err
+		}
+		cfg.EndpointStrategy = strategy
+	}
+	if cfg.EndpointStrategy == EndpointStrategyFailOver && cfg.Endpoints == nil {
+		return errors.New("mysql: endpointStrategy failover requires a non-empty endpoints list")
 	}
 
 	if cfg.TLS == nil {
@@ -425,6 +444,13 @@ func (cfg *Config) FormatDSN() string {
 
 	if len(cfg.Endpoints) > 0 {
 		writeDSNParam(&buf, &hasParam, "endpoints", url.QueryEscape(strings.Join(cfg.Endpoints, ",")))
+	}
+
+	// Omit round-robin, but preserve invalid input so ParseDSN can reject it.
+	if strategy, err := normalizedEndpointStrategy(cfg.EndpointStrategy); err != nil {
+		writeDSNParam(&buf, &hasParam, "endpointStrategy", url.QueryEscape(string(cfg.EndpointStrategy)))
+	} else if strategy == EndpointStrategyFailOver {
+		writeDSNParam(&buf, &hasParam, "endpointStrategy", string(strategy))
 	}
 
 	if cfg.compress {
@@ -605,10 +631,14 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 		key, value, found := strings.Cut(v, "=")
 		if !found {
 			// Every other key without a value keeps its historical meaning of
-			// "not a parameter". "endpoints" would silently disable routing,
-			// so reject it instead of falling back to the base address.
+			// "not a parameter". "endpoints" would silently disable routing and
+			// "endpointStrategy" would silently fall back to round-robin, so
+			// reject them instead of ignoring the intent.
 			if key == "endpoints" {
 				return errors.New("invalid endpoints value: missing '='")
+			}
+			if key == "endpointStrategy" {
+				return errors.New("invalid endpointStrategy value: missing '='")
 			}
 			continue
 		}
@@ -823,6 +853,14 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 				return fmt.Errorf("invalid endpoints value: %v", err)
 			}
 			cfg.Endpoints = strings.Split(endpoints, ",")
+
+		// Selection strategy for the endpoints list.
+		case "endpointStrategy":
+			strategy, err := parseEndpointStrategy(value)
+			if err != nil {
+				return err
+			}
+			cfg.EndpointStrategy = strategy
 
 		default:
 			value, err = url.QueryUnescape(value)

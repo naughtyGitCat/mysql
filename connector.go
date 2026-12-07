@@ -66,7 +66,7 @@ func encodeConnectionAttributesForHost(cfg *Config, serverHost string) string {
 func newConnector(cfg *Config) *connector {
 	c := &connector{cfg: cfg}
 	if cfg.Endpoints != nil {
-		c.endpoints, c.endpointErr = newEndpointSelector(cfg.Endpoints)
+		c.endpoints, c.endpointErr = newEndpointSelector(cfg.Endpoints, cfg.EndpointStrategy)
 	}
 	return c
 }
@@ -97,6 +97,20 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		// one, so report the mismatch instead.
 		if (cfg.Endpoints != nil) != (c.cfg.Endpoints != nil) || !slices.Equal(cfg.Endpoints, c.cfg.Endpoints) {
 			return nil, errors.New("mysql: BeforeConnect cannot change Endpoints; the candidate list is fixed by the connector")
+		}
+		// The routing strategy is captured with the candidates when the
+		// connector is created; accepting a changed value would silently use
+		// the old one.
+		wantStrategy, err := normalizedEndpointStrategy(c.cfg.EndpointStrategy)
+		if err != nil {
+			return nil, err
+		}
+		gotStrategy, err := normalizedEndpointStrategy(cfg.EndpointStrategy)
+		if err != nil {
+			return nil, err
+		}
+		if gotStrategy != wantStrategy {
+			return nil, errors.New("mysql: BeforeConnect cannot change EndpointStrategy; the strategy is fixed by the connector")
 		}
 		cfg.encodedAttributes = encodeConnectionAttributes(cfg)
 	}
@@ -353,8 +367,9 @@ func (c *connector) connectAndReadHandshake(ctx context.Context, cfg *Config) (*
 	return c.connectToEndpoints(ctx, cfg)
 }
 
-// connectToEndpoints tries the configured endpoints once each in round-robin
-// order, failing over only for transport errors before a handshake arrives.
+// connectToEndpoints tries the configured endpoints once each in the order
+// selected by the configured EndpointStrategy, failing over only for transport
+// errors before a handshake arrives.
 func (c *connector) connectToEndpoints(ctx context.Context, cfg *Config) (*mysqlConn, handshakeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, handshakeResult{}, err
