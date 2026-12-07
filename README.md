@@ -57,7 +57,19 @@ connector, err := mysql.NewConnector(cfg)
 user@tcp(db1.example.com:3306)/dbname?endpoints=db1.example.com:3306,db2.example.com:3306&endpointStrategy=failover
 ```
 
-The module path remains `github.com/go-sql-driver/mysql`, so existing imports are unchanged; select this fork with a `replace` directive or vendoring. See [endpoints](#endpoints) and [endpointStrategy](#endpointstrategy) for full behavior, validation, and timeouts.
+See [endpoints](#endpoints) and [endpointStrategy](#endpointstrategy) for full behavior, validation, and timeouts.
+
+### Using the fork with Go modules
+
+Keep importing `github.com/go-sql-driver/mysql`. Add the replacement in the consuming application's `go.mod` (keep your existing `require` if you already have one):
+
+```go.mod
+require github.com/go-sql-driver/mysql v1.11.0
+
+replace github.com/go-sql-driver/mysql => github.com/naughtyGitCat/mysql v0.0.0-20261207080901-782fbc8e9b74
+```
+
+Run `go mod tidy` to resolve the dependency. The pseudo-version pins the fork to commit `782fbc8e9b74`. Without the replacement, Go resolves the upstream module. A `replace` in a dependency's `go.mod` is not inherited by its consumers.
 
 ## Features
   * Lightweight and [fast](https://github.com/go-sql-driver/sql-benchmark "golang MySQL-Driver performance")
@@ -88,6 +100,9 @@ The module path remains `github.com/go-sql-driver/mysql`, so existing imports ar
 ---------------------------------------
 
 ## Installation
+
+For the multi-endpoint feature, use the [fork dependency](#using-the-fork-with-go-modules). The command below installs the upstream driver.
+
 Simple install the package to your [$GOPATH](https://github.com/golang/go/wiki/GOPATH "GOPATH") with the [go tool](https://golang.org/cmd/go/ "go command") from shell:
 ```bash
 go get -u github.com/go-sql-driver/mysql
